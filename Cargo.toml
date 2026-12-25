@@ -16,7 +16,7 @@ default = ["mcp-passthrough"]
 mcp-passthrough = []
 
 [dependencies]
-agent-client-protocol = "2.0.0"
+agent-client-protocol = "5.9.0"
 anyhow = "1.0.104"
 futures = "0.3.33"
 serde = { version = "1.0.229", features = ["derive"] }
