@@ -29,7 +29,7 @@ reasons it wins across the board:
 - **Process isolation, not embedding.** Like svkozak's, it spawns `pi` as a child (clean
   lifecycle, `kill_on_drop`). The `victor`/`harms-haus` adapters embed the entire pi SDK
   *inside* the adapter; `victor` runs it in a persistent background daemon (the ~194 MiB above).
-- **Lower streaming overhead.** Delta bursts are coalesced (~45× fewer ACP frames in the
+- **Lower streaming overhead.** Delta bursts are coalesced (~30× fewer ACP frames in the
   benchmark), both pipes are bounded for backpressure, and a dropped `pi` fails the turn loudly
   instead of hanging.
 - **More capability, not less.** It implements `session/request_permission` (a real tool
@@ -49,18 +49,20 @@ Bun/daemon procedure (victor).
 
 Working today (live-verified against real pi):
 
-- `initialize` handshake; advertises `load_session` (no auth method — pi provider keys are
-  configured externally via the pi CLI)
-- `session/new` — spawns and supervises a persistent `pi --mode rpc` session; advertises
-  pi's thinking levels (`off`..`xhigh`) as session modes and pi's models as a config option;
-  forwards ACP `mcpServers` to pi through a per-session `--mcp-config` file
+- `initialize` handshake; advertises `load_session` and image prompt support (no auth method —
+  pi provider keys are configured externally via the pi CLI)
+- `session/new` — spawns and supervises a persistent `pi --mode rpc` session; advertises the
+  thinking levels the session's model actually supports (`off`..`max`) as session modes and
+  pi's models as a config option; forwards ACP `mcpServers` to pi through a per-session
+  `--mcp-config` file
 - `session/prompt` — streams assistant output + reasoning as `agent_message_chunk` /
   `agent_thought_chunk`, coalescing delta bursts into far fewer frames; forwards image
   content blocks to pi
 - tool calls — pi tool execution maps to `tool_call` / `tool_call_update` (kind, status,
   output, cwd-resolved locations); `write`/`edit` surface as structured diffs
 - `session/request_permission` — a bundled pi extension gates tools via `ctx.ui.confirm`,
-  surfaced to the client as ACP permission requests (scope: `off` | `mutating` | `all`)
+  surfaced to the client as ACP permission requests carrying the command/path the tool is about
+  to run (scope: `off` | `mutating` | `all`)
 - `session/set_mode` — switches pi's thinking level
 - `session/set_config_option` — switches pi's model (validated; a bad model / missing key
   surfaces as an error)
@@ -69,9 +71,11 @@ Working today (live-verified against real pi):
 - `session/cancel` — aborts the turn and resolves it with `StopReason::Cancelled`
 - fails a turn loudly if pi exits before completing it
 
-Measured (deterministic bench, `node scripts/bench.mjs`): 1.95 MiB binary, ~3 ms cold start,
-~1M deltas/s with ~45x delta coalescing, ~5.6 MiB peak RSS. Both pi stdin and the event
+Measured (deterministic bench, `node scripts/bench.mjs`): 1.97 MiB binary, ~2.5 ms cold start,
+~790k deltas/s with ~30x delta coalescing, ~4 MiB peak RSS. Both pi stdin and the event
 stream are bounded, so a slow peer applies backpressure instead of buffering without limit.
+
+Verified against pi 0.83.0 and `agent-client-protocol` 2.0 (ACP wire v1).
 
 ## Install
 
@@ -109,6 +113,7 @@ your model provider / API key.
 ```bash
 cargo test                    # unit + transport tests (framing, translation, coalescing, correlation)
 cargo test --no-default-features  # verifies the no-MCP-passthrough build
+cargo audit --deny warnings       # RustSec advisories (also runs weekly in CI)
 node scripts/component-test.mjs   # end-to-end component test against a scripted fake pi (no model)
 node scripts/bench.mjs            # performance benchmarks (deterministic)
 node scripts/bench-compare.mjs    # head-to-head vs other pi ACP adapters (installs them)

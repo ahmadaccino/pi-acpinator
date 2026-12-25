@@ -47,6 +47,10 @@ pub enum Command {
         id: Option<String>,
         level: String,
     },
+    GetAvailableThinkingLevels {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     GetAvailableModels {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -97,13 +101,12 @@ pub struct ExtensionUiResponse {
     pub cancelled: Option<bool>,
 }
 
-/// A line read from pi stdout, classified. Anything unrecognized is `Other`.
+/// A line read from pi stdout, classified.
 #[derive(Debug, Clone)]
 pub enum Incoming {
     Response(Response),
     ExtensionUiRequest(ExtensionUiRequest),
     Event(Event),
-    Other,
 }
 
 /// A correlated command response (`{type:"response", command, success, id?, ...}`).
@@ -138,19 +141,18 @@ impl ExtensionUiRequest {
     pub fn expects_response(&self) -> bool {
         matches!(
             self.method.as_str(),
-            "confirm" | "select" | "input" | "editor" | "custom"
+            "confirm" | "select" | "input" | "editor"
         )
     }
 }
 
 /// An agent session event streamed on pi stdout. Only the fields we translate
-/// are typed; the rest ride along in `extra`.
+/// are typed; serde skips the rest without materializing them — which matters,
+/// because `agent_end` carries every message of a run.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Event {
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
-    pub message: Option<serde_json::Value>,
     #[serde(rename = "assistantMessageEvent", default)]
     pub assistant_message_event: Option<AssistantMessageEvent>,
     #[serde(rename = "toolCallId", default)]
@@ -163,8 +165,6 @@ pub struct Event {
     pub result: Option<serde_json::Value>,
     #[serde(rename = "isError", default)]
     pub is_error: Option<bool>,
-    #[serde(rename = "willRetry", default)]
-    pub will_retry: Option<bool>,
 }
 
 /// The streaming delta carried by a `message_update` event.
@@ -183,18 +183,15 @@ pub fn parse_line(line: &str) -> Option<Incoming> {
     if trimmed.is_empty() || !trimmed.starts_with('{') {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    let ty = value.get("type").and_then(|v| v.as_str())?;
-    match ty {
-        "response" => serde_json::from_value(value).ok().map(Incoming::Response),
-        "extension_ui_request" => serde_json::from_value(value)
+    // Every line carries `type`, which `Event` already holds, so the hot path
+    // (message_update, tool events) parses exactly once.
+    let event: Event = serde_json::from_str(trimmed).ok()?;
+    match event.kind.as_str() {
+        "response" => serde_json::from_str(trimmed).ok().map(Incoming::Response),
+        "extension_ui_request" => serde_json::from_str(trimmed)
             .ok()
             .map(Incoming::ExtensionUiRequest),
-        _ => Some(
-            serde_json::from_value::<Event>(value)
-                .map(Incoming::Event)
-                .unwrap_or(Incoming::Other),
-        ),
+        _ => Some(Incoming::Event(event)),
     }
 }
 

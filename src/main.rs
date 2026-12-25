@@ -2,6 +2,7 @@
 
 mod acp;
 mod pi;
+mod temp;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,16 +13,17 @@ use std::time::Duration;
 #[cfg(feature = "mcp-passthrough")]
 use agent_client_protocol::schema::v1::McpCapabilities;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionId, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
-    SessionId, SessionMode, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CurrentModeUpdate,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionId,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption, SessionId,
+    SessionMode, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse, StopReason, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
-use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Stdio};
+use agent_client_protocol::{Agent, Client, ConnectionTo, Stdio};
 use tokio::sync::Mutex;
 
 use crate::acp::translate;
@@ -29,13 +31,15 @@ use crate::pi::client::{PiClient, PiIncoming};
 use crate::pi::events::{
     Command, Event, ExtensionUiRequest, ExtensionUiResponse, Image, ImageKind, Incoming,
 };
+use crate::temp::TempFile;
 
 const PI_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
 const MODEL_CONFIG_ID: &str = "model";
 
-const THINKING_LEVELS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+/// Every level pi accepts; a session advertises the subset its model supports.
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ApprovalMode {
@@ -72,15 +76,6 @@ struct Config {
     gate_path: Option<Arc<str>>,
 }
 
-/// Owns the temp file for the bundled gate extension; removes it on shutdown.
-struct GateFile(PathBuf);
-
-impl Drop for GateFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 struct Session {
     pi: Arc<PiClient>,
     incoming: Mutex<PiIncoming>,
@@ -88,7 +83,7 @@ struct Session {
     cwd: PathBuf,
     aborted: AtomicBool,
     #[cfg(feature = "mcp-passthrough")]
-    _mcp_config: Option<crate::acp::mcp::ConfigFile>,
+    _mcp_config: Option<TempFile>,
     #[cfg(feature = "mcp-passthrough")]
     mcp_key: Option<u64>,
 }
@@ -132,16 +127,16 @@ async fn main() -> anyhow::Result<()> {
     let gate = if approval == ApprovalMode::Off {
         None
     } else {
-        let path =
-            std::env::temp_dir().join(format!("pi-acpinator-gate-{}.ts", uuid::Uuid::new_v4()));
-        std::fs::write(&path, include_str!("../assets/permission-gate.ts"))?;
-        Some(GateFile(path))
+        Some(TempFile::write(
+            "-gate.ts",
+            include_str!("../assets/permission-gate.ts"),
+        )?)
     };
     let config = Config {
         approval,
         gate_path: gate
             .as_ref()
-            .map(|g| Arc::from(g.0.to_string_lossy().as_ref())),
+            .map(|g| Arc::from(g.path().to_string_lossy().as_ref())),
     };
 
     let state = State {
@@ -149,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
         config,
     };
 
-    Agent
+    let serve = Agent
         .builder()
         .name("pi-acpinator")
         .on_receive_request(
@@ -226,7 +221,16 @@ async fn main() -> anyhow::Result<()> {
                                 .await;
                         }
                         let _ = match result {
-                            Ok(run) => responder.respond(PromptResponse::new(run.stop_reason)),
+                            Ok(PromptRun {
+                                outcome: Ok(stop_reason),
+                                ..
+                            }) => responder.respond(PromptResponse::new(stop_reason)),
+                            Ok(PromptRun {
+                                outcome: Err(message),
+                                ..
+                            }) => responder.respond_with_error(
+                                agent_client_protocol::util::internal_error(message),
+                            ),
                             Err(err) => responder.respond_with_error(
                                 agent_client_protocol::util::internal_error(err.to_string()),
                             ),
@@ -269,8 +273,8 @@ async fn main() -> anyhow::Result<()> {
                 let state = state.clone();
                 async move |req: SetSessionConfigOptionRequest,
                             responder,
-                            _conn: ConnectionTo<Client>| {
-                    match set_config_option(&state, &req).await {
+                            conn: ConnectionTo<Client>| {
+                    match set_config_option(&state, &req, &conn).await {
                         Ok(options) => {
                             responder.respond(SetSessionConfigOptionResponse::new(options))
                         }
@@ -282,22 +286,36 @@ async fn main() -> anyhow::Result<()> {
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .on_receive_dispatch(
-            async move |message: Dispatch, cx: ConnectionTo<Client>| match message {
-                Dispatch::Response(result, router) => router.respond_with_result(result),
-                other => other.respond_with_error(
-                    agent_client_protocol::util::internal_error("unhandled message"),
-                    cx,
-                ),
-            },
-            agent_client_protocol::on_receive_dispatch!(),
-        )
-        .connect_to(Stdio::new())
-        .await
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+        .connect_to(Stdio::new());
 
-    drop(gate);
+    // Serve until the client disconnects or terminates us; a signal has to unwind
+    // normally so the temp files (MCP configs hold client secrets) are unlinked
+    // — sessions first, then the gate extension they were spawned with.
+    tokio::select! {
+        result = serve => result.map_err(|err| anyhow::anyhow!("{err}"))?,
+        _ = terminated() => {}
+    }
     Ok(())
+}
+
+async fn terminated() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(terminate) => terminate,
+            Err(err) => {
+                tracing::warn!(%err, "cannot watch SIGTERM");
+                return std::future::pending().await;
+            }
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Modes + config options advertised to the client for a session.
@@ -307,7 +325,9 @@ struct SessionSetup {
 }
 
 fn agent_capabilities() -> AgentCapabilities {
-    let capabilities = AgentCapabilities::new().load_session(true);
+    let capabilities = AgentCapabilities::new()
+        .load_session(true)
+        .prompt_capabilities(PromptCapabilities::new().image(true));
     #[cfg(feature = "mcp-passthrough")]
     let capabilities = capabilities.mcp_capabilities(McpCapabilities::new().http(true).sse(true));
     capabilities
@@ -318,9 +338,20 @@ struct SpawnedPi {
     incoming: PiIncoming,
     setup: SessionSetup,
     #[cfg(feature = "mcp-passthrough")]
-    mcp_config: Option<crate::acp::mcp::ConfigFile>,
+    mcp_config: Option<TempFile>,
     #[cfg(feature = "mcp-passthrough")]
     mcp_key: Option<u64>,
+}
+
+/// pi's own rule for a session id, which it turns into a session file name:
+/// alphanumeric, `.`, `-`, `_`, starting and ending alphanumeric.
+fn is_valid_session_id(id: &str) -> bool {
+    let alphanumeric = |c: char| c.is_ascii_alphanumeric();
+    id.starts_with(alphanumeric)
+        && id.ends_with(alphanumeric)
+        && id
+            .chars()
+            .all(|c| alphanumeric(c) || matches!(c, '.' | '-' | '_'))
 }
 
 /// Spawn `pi --mode rpc` bound to `session_id`, run the handshake, and build the
@@ -331,6 +362,9 @@ async fn spawn_pi(
     session_id: &str,
     mcp_servers: &[McpServer],
 ) -> anyhow::Result<SpawnedPi> {
+    if !is_valid_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
     #[cfg(feature = "mcp-passthrough")]
     let mcp_config = crate::acp::mcp::prepare(mcp_servers)?;
     #[cfg(not(feature = "mcp-passthrough"))]
@@ -437,8 +471,42 @@ async fn session_setup(pi: &PiClient) -> anyhow::Result<SessionSetup> {
         .and_then(|d| d.get("models").and_then(|m| m.as_array().cloned()))
         .unwrap_or_default();
 
+    // Advisory: a pi that can't answer just gets every level advertised, and a
+    // failure here must not condemn an otherwise healthy session.
+    let id = pi.next_id();
+    let levels = pi
+        .request(
+            Command::GetAvailableThinkingLevels {
+                id: Some(id.clone()),
+            },
+            &id,
+            PI_STATE_TIMEOUT,
+        )
+        .await
+        .ok()
+        .and_then(|response| response.data)
+        .and_then(|d| d.get("levels").and_then(|l| l.as_array().cloned()))
+        .unwrap_or_default();
+
+    let modes = thinking_modes(&current_level, &levels);
+    // pi's level is outside what we advertise: move pi instead of lying to the client.
+    let clamped = modes.current_mode_id.0.as_ref();
+    if clamped != current_level {
+        let id = pi.next_id();
+        let _ = pi
+            .request(
+                Command::SetThinkingLevel {
+                    id: Some(id.clone()),
+                    level: clamped.to_string(),
+                },
+                &id,
+                PI_STATE_TIMEOUT,
+            )
+            .await;
+    }
+
     Ok(SessionSetup {
-        modes: thinking_modes(&current_level),
+        modes,
         config_options: vec![model_config_option(
             &models,
             translate::current_model_value(&state),
@@ -616,6 +684,7 @@ async fn set_session_mode(state: &State, req: &SetSessionModeRequest) -> anyhow:
 async fn set_config_option(
     state: &State,
     req: &SetSessionConfigOptionRequest,
+    conn: &ConnectionTo<Client>,
 ) -> anyhow::Result<Vec<SessionConfigOption>> {
     if req.config_id.0.as_ref() != MODEL_CONFIG_ID {
         anyhow::bail!("unknown config option: {}", req.config_id.0);
@@ -661,7 +730,16 @@ async fn set_config_option(
         );
     }
     match session_setup(&session.pi).await {
-        Ok(setup) => Ok(setup.config_options),
+        Ok(setup) => {
+            // A new model clamps pi's thinking level, so re-sync the client's mode.
+            let _ = conn.send_notification(SessionNotification::new(
+                req.session_id.clone(),
+                SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
+                    setup.modes.current_mode_id,
+                )),
+            ));
+            Ok(setup.config_options)
+        }
         Err(err) => {
             state
                 .remove_session_if_same(&req.session_id, &session)
@@ -686,9 +764,20 @@ fn model_config_option(
     .description(Some("The model pi uses for this session".to_string()))
 }
 
-/// Advertise pi's thinking levels as ACP session modes.
-fn thinking_modes(current: &str) -> SessionModeState {
-    let modes = THINKING_LEVELS
+/// Advertise the thinking levels the session's model supports as ACP session
+/// modes, falling back to every level pi knows if it reports none.
+fn thinking_modes(current: &str, available: &[serde_json::Value]) -> SessionModeState {
+    let levels: Vec<&str> = available
+        .iter()
+        .filter_map(|level| level.as_str())
+        .filter(|level| THINKING_LEVELS.contains(level))
+        .collect();
+    let levels = if levels.is_empty() {
+        THINKING_LEVELS.to_vec()
+    } else {
+        levels
+    };
+    let modes = levels
         .iter()
         .map(|level| {
             let name = format!("{}{}", level[..1].to_uppercase(), &level[1..]);
@@ -696,16 +785,17 @@ fn thinking_modes(current: &str) -> SessionModeState {
                 .description(Some(format!("Thinking level: {level}")))
         })
         .collect();
-    let current = if THINKING_LEVELS.contains(&current) {
+    let current = if levels.contains(&current) {
         current
     } else {
-        "medium"
+        levels[0]
     };
     SessionModeState::new(SessionModeId::new(current), modes)
 }
 
 struct PromptRun {
-    stop_reason: StopReason,
+    /// `Err` fails the ACP request; the session itself may still be usable.
+    outcome: Result<StopReason, String>,
     session_alive: bool,
 }
 
@@ -719,19 +809,28 @@ async fn run_prompt(
     let _turn = session.turn_lock.lock().await;
     let session_id = req.session_id.clone();
     session.aborted.store(false, Ordering::SeqCst);
-    session
-        .pi
-        .send(Command::Prompt {
-            id: None,
-            message: prompt_text(&req.prompt),
-            images: prompt_images(&req.prompt),
-            streaming_behavior: None,
-        })
-        .await?;
+    let id = session.pi.next_id();
+    // Tracked, not fire-and-forget: pi answers a rejected prompt (bad model, no
+    // API key, …) with a response and no events, which would hang the turn.
+    let mut accepted = Some(
+        session
+            .pi
+            .dispatch(
+                Command::Prompt {
+                    id: Some(id.clone()),
+                    message: prompt_text(&req.prompt),
+                    images: prompt_images(&req.prompt),
+                    streaming_behavior: None,
+                },
+                &id,
+            )
+            .await?,
+    );
 
     let mut incoming = session.incoming.lock().await;
     let mut coalescer = Coalescer::default();
     while let Some(first) = incoming.recv().await {
+
         // Drain the burst already queued, coalescing contiguous text/thought
         // deltas into one chunk without adding latency.
         let mut item = Some(first);
@@ -753,13 +852,15 @@ async fn run_prompt(
                                 update,
                             ));
                         }
-                        if event.kind == "agent_end" && !event.will_retry.unwrap_or(false) {
+                        // `agent_settled`, not `agent_end`: pi keeps going after a
+                        // run for retries, compaction and queued messages.
+                        if event.kind == "agent_settled" {
                             return Ok(PromptRun {
-                                stop_reason: if session.aborted.load(Ordering::SeqCst) {
+                                outcome: Ok(if session.aborted.load(Ordering::SeqCst) {
                                     StopReason::Cancelled
                                 } else {
                                     StopReason::EndTurn
-                                },
+                                }),
                                 session_alive: true,
                             });
                         }
@@ -776,12 +877,12 @@ async fn run_prompt(
         }
         flush(&mut coalescer, &conn, &session_id);
     }
-    // pi closed its stream before a terminal agent_end: surface a failure
-    // instead of a false EndTurn (unless we asked it to abort).
+    // pi closed its stream before settling: surface a failure instead of a false
+    // EndTurn (unless we asked it to abort).
     flush(&mut coalescer, &conn, &session_id);
     if session.aborted.load(Ordering::SeqCst) {
         return Ok(PromptRun {
-            stop_reason: StopReason::Cancelled,
+            outcome: Ok(StopReason::Cancelled),
             session_alive: false,
         });
     }
@@ -884,11 +985,18 @@ async fn request_permission(
     let title = ui
         .title
         .clone()
-        .or_else(|| ui.message.clone())
         .unwrap_or_else(|| "Allow tool?".to_string());
+    // The gate puts the tool + its command/path in `message`; surface it so the
+    // user approves what actually runs, not just a tool name. An empty content
+    // list would *clear* the client's content, so stay unset without a message.
+    let content = ui
+        .message
+        .clone()
+        .map(|message| translate::tool_content(&serde_json::Value::String(message)))
+        .filter(|content| !content.is_empty());
     let tool_call = ToolCallUpdate::new(
         ToolCallId::new(ui.id.as_str()),
-        ToolCallUpdateFields::new().title(title),
+        ToolCallUpdateFields::new().title(title).content(content),
     );
     let options = vec![
         PermissionOption::new(
@@ -991,12 +1099,19 @@ fn tool_updates(event: &Event, cwd: &Path) -> Vec<SessionUpdate> {
 fn prompt_text(blocks: &[ContentBlock]) -> String {
     let mut out = String::new();
     for block in blocks {
-        if let ContentBlock::Text(text) = block {
-            if !out.is_empty() {
-                out.push('\n');
+        // Resource links are part of the ACP baseline (`@file` mentions in Zed):
+        // hand pi the path so it can read the file instead of dropping the mention.
+        let text = match block {
+            ContentBlock::Text(text) => text.text.clone(),
+            ContentBlock::ResourceLink(link) => {
+                link.uri.strip_prefix("file://").unwrap_or(&link.uri).into()
             }
-            out.push_str(&text.text);
+            _ => continue,
+        };
+        if !out.is_empty() {
+            out.push('\n');
         }
+        out.push_str(&text);
     }
     out
 }
@@ -1101,16 +1216,60 @@ mod tests {
     }
 
     #[test]
-    fn extracts_prompt_images() {
-        use agent_client_protocol::schema::v1::ImageContent;
+    fn rejects_session_ids_pi_would_refuse() {
+        assert!(is_valid_session_id(&uuid::Uuid::new_v4().to_string()));
+        assert!(is_valid_session_id("a"));
+        assert!(is_valid_session_id("my.session_1-x"));
+        for bad in [
+            "",
+            "../escape",
+            "a/b",
+            ".hidden",
+            "trailing-",
+            "_leading",
+            "sp ace",
+        ] {
+            assert!(!is_valid_session_id(bad), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn advertises_only_supported_thinking_levels() {
+        let modes = thinking_modes(
+            "xhigh",
+            &[
+                serde_json::json!("off"),
+                serde_json::json!("medium"),
+                serde_json::json!("nonsense"),
+            ],
+        );
+        let ids: Vec<&str> = modes
+            .available_modes
+            .iter()
+            .map(|mode| mode.id.0.as_ref())
+            .collect();
+        assert_eq!(ids, ["off", "medium"]);
+        // pi's current level is unsupported by this model: fall back to the first
+        assert_eq!(modes.current_mode_id.0.as_ref(), "off");
+
+        // a pi that reports nothing gets every level pi knows
+        let all = thinking_modes("high", &[]);
+        assert_eq!(all.available_modes.len(), THINKING_LEVELS.len());
+        assert_eq!(all.current_mode_id.0.as_ref(), "high");
+    }
+
+    #[test]
+    fn extracts_prompt_images_text_and_resource_links() {
+        use agent_client_protocol::schema::v1::{ImageContent, ResourceLink, TextContent};
         let blocks = vec![
-            ContentBlock::Text(agent_client_protocol::schema::v1::TextContent::new("hi")),
+            ContentBlock::Text(TextContent::new("hi")),
             ContentBlock::Image(ImageContent::new("BASE64DATA", "image/png")),
+            ContentBlock::ResourceLink(ResourceLink::new("main.rs", "file:///w/src/main.rs")),
         ];
         let images = prompt_images(&blocks);
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].data, "BASE64DATA");
         assert_eq!(images[0].mime_type, "image/png");
-        assert_eq!(prompt_text(&blocks), "hi");
+        assert_eq!(prompt_text(&blocks), "hi\n/w/src/main.rs");
     }
 }

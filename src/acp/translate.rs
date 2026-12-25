@@ -94,19 +94,14 @@ pub fn tool_result_text(value: &Value) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
         Value::Object(map) => {
-            if let Some(content) = map.get("content") {
-                tool_result_text(content).unwrap_or_default()
-            } else if let Some(out) = map
-                .get("stdout")
+            let field = map
+                .get("content")
+                .or_else(|| map.get("stdout"))
                 .or_else(|| map.get("output"))
                 .or_else(|| map.get("text"))
                 .or_else(|| map.get("result"))
-                .or_else(|| map.get("message"))
-            {
-                tool_result_text(out).unwrap_or_default()
-            } else {
-                return None;
-            }
+                .or_else(|| map.get("message"))?;
+            tool_result_text(field).unwrap_or_default()
         }
         other => other.to_string(),
     };
@@ -309,13 +304,18 @@ pub fn history_updates(messages: &[Value], cwd: &Path) -> Vec<SessionUpdate> {
     out
 }
 
+/// pi user content is either a plain string or an array of content blocks.
 fn joined_text(content: Option<&Value>) -> Option<String> {
-    let parts = content?.as_array()?;
-    let text: String = parts
-        .iter()
-        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|p| p.get("text").and_then(Value::as_str))
-        .collect();
+    let content = content?;
+    let text = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => return None,
+    };
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -429,6 +429,7 @@ mod tests {
     #[test]
     fn replays_history_in_order() {
         let msgs = vec![
+            serde_json::json!({"role":"user","content":"plain string"}),
             serde_json::json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
             serde_json::json!({"role":"assistant","content":[
                 {"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"ls"}}
@@ -448,6 +449,6 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, ["user", "tool", "tool_update", "msg"]);
+        assert_eq!(kinds, ["user", "user", "tool", "tool_update", "msg"]);
     }
 }

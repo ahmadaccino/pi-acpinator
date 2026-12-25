@@ -8,3 +8,4 @@ npm/pi-acpinator/node_modules/
 .crush/
 .glimpse
 .DS_Store
+.pi-subagents/

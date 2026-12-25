@@ -1,45 +1,28 @@
 //! ACP MCP server configs -> Pi MCP adapter config files.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use agent_client_protocol::schema::v1::{EnvVariable, HttpHeader, McpServer};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Map, Value};
 
+use crate::temp::TempFile;
+
 pub(crate) struct PreparedConfig {
-    file: Option<ConfigFile>,
+    file: Option<TempFile>,
     key: Option<u64>,
 }
 
 impl PreparedConfig {
     pub(crate) fn path(&self) -> Option<&Path> {
-        self.file.as_ref().map(ConfigFile::path)
+        self.file.as_ref().map(TempFile::path)
     }
 
-    pub(crate) fn into_parts(self) -> (Option<ConfigFile>, Option<u64>) {
+    pub(crate) fn into_parts(self) -> (Option<TempFile>, Option<u64>) {
         (self.file, self.key)
-    }
-}
-
-/// Owns a temporary Pi MCP config file and removes it with the session.
-pub(crate) struct ConfigFile {
-    path: PathBuf,
-}
-
-impl ConfigFile {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ConfigFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -52,7 +35,7 @@ pub(crate) fn prepare(servers: &[McpServer]) -> Result<PreparedConfig> {
     };
     let key = config_text_key(&text);
     Ok(PreparedConfig {
-        file: Some(write_temp_config(&text)?),
+        file: Some(TempFile::write("-mcp.json", &text)?),
         key: Some(key),
     })
 }
@@ -157,31 +140,6 @@ fn unique_name(name: &str, used: &mut HashSet<String>) -> String {
         }
     }
     unreachable!()
-}
-
-fn write_temp_config(contents: &str) -> Result<ConfigFile> {
-    let path = std::env::temp_dir().join(format!("pi-acpinator-mcp-{}.json", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let write_result = (|| -> Result<()> {
-        let mut file = options
-            .open(&path)
-            .with_context(|| format!("failed to create MCP config at {}", path.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("failed to write MCP config at {}", path.display()))?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&path);
-        return Err(err);
-    }
-    Ok(ConfigFile { path })
 }
 
 #[cfg(test)]

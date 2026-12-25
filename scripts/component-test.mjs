@@ -61,6 +61,7 @@ const tools = [];
 let histText = "";
 let concurrentText = "";
 let permissionText = "";
+let permissionRequest = null;
 const concurrentDone = new Set();
 
 function finish() {
@@ -85,7 +86,7 @@ function collectUpdate(update) {
 			concurrentText += update.content.text;
 		return;
 	}
-	if (stage === "permission") {
+	if (stage === "permission" || stage === "permission-allow") {
 		if (k === "agent_message_chunk" && update.content?.text)
 			permissionText += update.content.text;
 		return;
@@ -132,6 +133,10 @@ child.stdout.on("data", (d) => {
 				"initialize advertises no auth (pi keys are external)",
 				(m.result.authMethods || []).length === 0,
 			);
+			check(
+				"initialize advertises image prompt support",
+				m.result.agentCapabilities?.promptCapabilities?.image === true,
+			);
 			send({
 				jsonrpc: "2.0",
 				id: 2,
@@ -146,8 +151,9 @@ child.stdout.on("data", (d) => {
 			sid = m.result.sessionId;
 			check("session/new forwards MCP config", true);
 			check(
-				"session/new returns 6 thinking modes",
-				m.result.modes?.availableModes?.length === 6,
+				"session/new advertises the model's thinking levels",
+				m.result.modes?.availableModes?.map((mode) => mode.id).join() ===
+					"off,minimal,low,medium,high",
 			);
 			const co = m.result.configOptions?.[0];
 			const opts = co?.select?.options || co?.options || [];
@@ -158,8 +164,19 @@ child.stdout.on("data", (d) => {
 			prompt(3, "go");
 		} else if (m.method === "session/update" && m.params?.sessionId === sid) {
 			collectUpdate(m.params.update);
+		} else if (m.method === "session/request_permission") {
+			permissionRequest = m.params;
+			if (stage === "permission-allow")
+				send({
+					jsonrpc: "2.0",
+					id: m.id,
+					result: { outcome: { outcome: "selected", optionId: "allow" } },
+				});
 		} else if (m.id === 3 && m.result) {
-			check("prompt streamed coalesced text", text === "Hello world");
+			check(
+				"turn survives a mid-run agent_end and ends on agent_settled",
+				text === "Hello world",
+			);
 			check("prompt streamed thoughts", thoughts === "pondering");
 			check(
 				"tool_call emitted as execute",
@@ -245,9 +262,20 @@ child.stdout.on("data", (d) => {
 				permissionText === "denied",
 			);
 			check(
+				"permission request shows what the tool will run",
+				permissionRequest?.toolCall?.title === "Allow bash?" &&
+					permissionRequest?.toolCall?.content?.[0]?.content?.text ===
+						"bash: true",
+			);
+			check(
 				"permission timeout turn completes",
 				m.result.stopReason === "end_turn",
 			);
+			stage = "permission-allow";
+			permissionText = "";
+			prompt(16, "permission-timeout");
+		} else if (m.id === 16 && m.result) {
+			check("approved permission reaches pi", permissionText === "allowed");
 			stage = "exit";
 			prompt(12, "exit-early");
 		} else if (m.id === 12 && m.error) {
@@ -261,14 +289,41 @@ child.stdout.on("data", (d) => {
 				params: { sessionId: sid, cwd: "/tmp", mcpServers: MCP_SERVERS },
 			});
 		} else if (m.id === 13 && m.result) {
+			send({
+				jsonrpc: "2.0",
+				id: 14,
+				method: "session/load",
+				params: {
+					sessionId: "../escape",
+					cwd: "/tmp",
+					mcpServers: MCP_SERVERS,
+				},
+			});
 			check(
 				"session/load respawns after dead pi",
 				histText.includes("U") &&
 					histText.includes("A") &&
 					histText.includes("T"),
 			);
+		} else if (m.id === 14) {
+			check(
+				"session/load rejects a path-unsafe session id",
+				JSON.stringify(m.error?.data ?? "").includes("invalid session id"),
+			);
+			stage = "reject";
+			prompt(15, "reject-prompt");
+		} else if (m.id === 15) {
+			check("rejected prompt fails the turn instead of hanging", !!m.error);
+			stage = "survives";
+			text = "";
+			prompt(17, "go");
+		} else if (m.id === 17) {
+			check(
+				"session survives a rejected prompt",
+				!m.error && m.result?.stopReason === "end_turn",
+			);
 			finish();
-		} else if ([3, 8, 9, 10, 11, 13].includes(m.id) && m.error) {
+		} else if ([3, 8, 9, 10, 11, 13, 16, 17].includes(m.id) && m.error) {
 			check(`request ${m.id} no error`, false);
 			finish();
 		}

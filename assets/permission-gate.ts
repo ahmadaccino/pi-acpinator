@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const READ_ONLY = new Set(["read", "grep", "find", "ls", "glob"]);
+const READ_ONLY = new Set(["read", "grep", "find", "ls"]);
 
 type Mode = "off" | "mutating" | "all";
 

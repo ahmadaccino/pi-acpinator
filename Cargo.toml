@@ -2,7 +2,7 @@
 name = "pi-acpinator"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A fast, tiny ACP (Agent Client Protocol) adapter for the pi coding agent."
 license = "MIT"
 repository = "https://github.com/ahmadaccino/pi-acpinator"
@@ -16,13 +16,12 @@ default = ["mcp-passthrough"]
 mcp-passthrough = []
 
 [dependencies]
-agent-client-protocol = "1.2.0"
-anyhow = "1.0.103"
-bytes = "1.12.1"
-futures = "0.3.32"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-tokio = { version = "1.52.3", features = [
+agent-client-protocol = "2.0.0"
+anyhow = "1.0.104"
+futures = "0.3.33"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = [
   "rt",
   "macros",
   "process",
@@ -32,10 +31,10 @@ tokio = { version = "1.52.3", features = [
   "time",
   "signal",
 ] }
-tokio-util = { version = "0.7.18", features = ["codec"] }
+tokio-util = { version = "0.7.19", features = ["codec"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-uuid = { version = "1.23.4", features = ["v4"] }
+uuid = { version = "1.24.0", features = ["v4"] }
 
 [profile.release]
 opt-level = 3

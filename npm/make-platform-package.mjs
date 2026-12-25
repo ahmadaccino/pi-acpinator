@@ -30,6 +30,11 @@ writeFileSync(
       version,
       description: `pi-acpinator prebuilt binary for ${platform} ${arch}.`,
       license: "MIT",
+      // npm publish --provenance needs the source repo on the package
+      repository: {
+        type: "git",
+        url: "git+https://github.com/ahmadaccino/pi-acpinator.git",
+      },
       os: [platform],
       cpu: [arch],
       files: ["bin"],

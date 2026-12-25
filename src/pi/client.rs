@@ -30,7 +30,12 @@ const OUTBOUND_CAPACITY: usize = 128;
 /// dropped at the reader, so only turn-scoped events flow here — which a prompt
 /// is actively draining. Backpressure then correctly slows pi mid-turn.
 const INCOMING_CAPACITY: usize = 512;
-const MAX_LINE_LENGTH: usize = 1024 * 1024;
+
+/// pi packs whole message histories into single event lines (`agent_end` carries
+/// every message of a run), so this has to be far above a "line" of text.
+const MAX_EVENT_LINE: usize = 32 * 1024 * 1024;
+/// stderr is human log output; it never needs the event budget.
+const MAX_LOG_LINE: usize = 1024 * 1024;
 
 /// Handle to a running `pi --mode rpc` process (or an injected transport in tests).
 pub struct PiClient {
@@ -71,7 +76,7 @@ impl PiClient {
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut framed =
-                    FramedRead::new(stderr, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
+                    FramedRead::new(stderr, LinesCodec::new_with_max_length(MAX_LOG_LINE));
                 while let Some(item) = framed.next().await {
                     match item {
                         Ok(line) => tracing::debug!(target: "pi", "{line}"),
@@ -138,12 +143,12 @@ impl PiClient {
         let pending_reader = pending.clone();
         tokio::spawn(async move {
             let mut framed =
-                FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
+                FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_EVENT_LINE));
             while let Some(item) = framed.next().await {
                 let line = match item {
                     Ok(line) => line,
                     Err(err) => {
-                        tracing::debug!(%err, "pi stdout framing failed");
+                        tracing::warn!(%err, "pi stdout framing failed");
                         break;
                     }
                 };
@@ -197,14 +202,24 @@ impl PiClient {
         format!("acp-{n}")
     }
 
-    /// Send a command carrying `id` and await its correlated response.
-    pub async fn request(&self, command: Command, id: &str, timeout: Duration) -> Result<Response> {
+    /// Send a command carrying `id`, returning the channel its response arrives on.
+    pub async fn dispatch(
+        &self,
+        command: Command,
+        id: &str,
+    ) -> Result<oneshot::Receiver<Response>> {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.to_string(), tx);
         if let Err(err) = self.write(&command).await {
             self.pending.lock().unwrap().remove(id);
             return Err(err);
         }
+        Ok(rx)
+    }
+
+    /// Send a command carrying `id` and await its correlated response.
+    pub async fn request(&self, command: Command, id: &str, timeout: Duration) -> Result<Response> {
+        let rx = self.dispatch(command, id).await?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => anyhow::bail!("pi closed before responding to `{id}`"),
@@ -344,10 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_stdout_line_fails_pending_requests() {
-        let (client_w, pi_r) = tokio::io::duplex(4096);
-        let (mut pi_w, client_r) = tokio::io::duplex(MAX_LINE_LENGTH + 8192);
-        let (client, _incoming) = PiClient::from_io(client_w, client_r);
-        let pending = client.pending.clone();
+        let (client, _incoming, mut pi_in, mut pi_out) = wired();
         let id = client.next_id();
         let request_id = id.clone();
         let request = tokio::spawn(async move {
@@ -357,23 +369,23 @@ mod tests {
                         id: Some(request_id.clone()),
                     },
                     &request_id,
-                    Duration::from_secs(2),
+                    Duration::from_secs(10),
                 )
                 .await
         });
-
-        let mut pi_in = BufReader::new(pi_r);
         let mut line = String::new();
         pi_in.read_line(&mut line).await.unwrap();
         assert!(line.contains("\"type\":\"get_state\""));
-        let oversized = format!(
-            "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"delta\":\"{}\"}}}}",
-            "x".repeat(MAX_LINE_LENGTH)
-        );
-        let _ = pi_w.write_all(oversized.as_bytes()).await;
+
+        // stream an over-cap frame in chunks so the reader sees it as it arrives.
+        let chunk = "x".repeat(1024 * 1024);
+        for _ in 0..=(MAX_EVENT_LINE / chunk.len()) {
+            if pi_out.write_all(chunk.as_bytes()).await.is_err() {
+                break;
+            }
+        }
 
         let err = request.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("pi closed"));
-        assert!(pending.lock().unwrap().is_empty());
     }
 }

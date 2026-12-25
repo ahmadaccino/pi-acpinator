@@ -11,6 +11,12 @@ const reply = (cmd, id, data) =>
 const replyError = (cmd, id, error) =>
 	write({ type: "response", command: cmd, success: false, id, error });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// pi emits agent_end per low-level run, then agent_settled once the whole
+// session-level run is done. Clients must wait for agent_settled.
+const settle = () => {
+	write({ type: "agent_end", messages: [], willRetry: false });
+	write({ type: "agent_settled" });
+};
 const argValue = (flag) => {
 	const index = process.argv.indexOf(flag);
 	return index >= 0 ? process.argv[index + 1] : undefined;
@@ -45,8 +51,9 @@ const MODELS = [
 	{ id: "m1", name: "Model One", provider: "prov" },
 	{ id: "m2", name: "Model Two", provider: "prov" },
 ];
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 const HISTORY = [
-	{ role: "user", content: [{ type: "text", text: "prior question" }] },
+	{ role: "user", content: "prior question" },
 	{
 		role: "assistant",
 		content: [
@@ -79,7 +86,7 @@ async function runSerializedPrompt() {
 			type: "message_update",
 			assistantMessageEvent: { type: "text_delta", delta: "OVERLAP" },
 		});
-		write({ type: "agent_end", willRetry: false });
+		settle();
 		return;
 	}
 	serializedPromptActive = true;
@@ -88,7 +95,7 @@ async function runSerializedPrompt() {
 		type: "message_update",
 		assistantMessageEvent: { type: "text_delta", delta: `serialized-${n}` },
 	});
-	write({ type: "agent_end", willRetry: false });
+	settle();
 	serializedPromptActive = false;
 }
 
@@ -121,7 +128,7 @@ async function runPermissionPrompt() {
 			delta: response?.confirmed ? "allowed" : "denied",
 		},
 	});
-	write({ type: "agent_end", willRetry: false });
+	settle();
 }
 
 async function runPrompt(message = "") {
@@ -134,7 +141,7 @@ async function runPrompt(message = "") {
 				assistantMessageEvent: { type: "text_delta", delta: "tok " },
 			});
 		}
-		write({ type: "agent_end", willRetry: false });
+		settle();
 		return;
 	}
 	if (message === "serialize-check") {
@@ -200,11 +207,13 @@ async function runPrompt(message = "") {
 		isError: false,
 	});
 	await sleep(5);
+	// a low-level run ends and pi keeps going (compaction/queued work)
+	write({ type: "agent_end", messages: [], willRetry: false });
 	write({
 		type: "message_update",
 		assistantMessageEvent: { type: "text_delta", delta: " world" },
 	});
-	write({ type: "agent_end", willRetry: false });
+	settle();
 }
 
 process.stdin.on("data", (d) => {
@@ -233,6 +242,9 @@ process.stdin.on("data", (d) => {
 			case "get_available_models":
 				reply("get_available_models", m.id, { models: MODELS });
 				break;
+			case "get_available_thinking_levels":
+				reply("get_available_thinking_levels", m.id, { levels: THINKING_LEVELS });
+				break;
 			case "get_commands":
 				reply("get_commands", m.id, { commands: [] });
 				break;
@@ -248,15 +260,20 @@ process.stdin.on("data", (d) => {
 					});
 				break;
 			case "set_thinking_level":
-				if (m.level === "xhigh")
-					replyError("set_thinking_level", m.id, "unsupported test level");
+				if (!THINKING_LEVELS.includes(m.level))
+					replyError("set_thinking_level", m.id, "model does not support that level");
 				else reply("set_thinking_level", m.id, { thinkingLevel: m.level });
 				break;
 			case "prompt":
-				runPrompt(m.message);
+				if (m.message === "reject-prompt")
+					replyError("prompt", m.id, "no API key for that model");
+				else {
+					if (m.id) reply("prompt", m.id, {});
+					runPrompt(m.message);
+				}
 				break;
 			case "abort":
-				write({ type: "agent_end", willRetry: false });
+				settle();
 				break;
 			case "extension_ui_response": {
 				const waiter = uiWaiters.get(m.id);
